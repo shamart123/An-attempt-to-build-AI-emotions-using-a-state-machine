@@ -1,0 +1,1310 @@
+import streamlit as st
+import os
+from openai import OpenAI
+from datetime import datetime
+import json
+import math
+import re
+import time
+import urllib.parse
+
+# ==========================================
+# 0. 内分泌引擎核心类
+# ==========================================
+DT = 60
+H = DT / 3600.0
+TAU = 28 * 24
+# 在场感带来的 S 增益（每小时、按张力百分比）。250 相当于"全程贴着"，
+# 只是聊天的话 45 左右更接近直觉：聊半小时 S 才涨十来个点。
+CONTACT_GAIN_H = 45.0
+ESPIKE_CAP = 15.0            # 火花上限（原来 25 会顶死，让 T 只涨不落）
+
+# ==========================================
+# 记忆卡（只读）
+# ==========================================
+MEMORY_CARD_PATH = r"C:\Users\32149\.dsh\surfcore\characters\char-mwc31hdj\memory\memory-card-prompt-qq.md"
+
+
+# ---- 春风服务端（8788）：状态与结算都在那边，这里只借她的嘴 ----
+
+def cf_endpoint(path, payload=None, timeout=8):
+    """服务端 8788 的一个薄壳：拿状态 / 推时间。失败返回 None，不抛。"""
+    base = CHUNFENG_SAY.rsplit("/", 1)[0]
+    url = base + path
+    try:
+        if payload is None:
+            req = urllib.request.Request(url)
+        else:
+            req = urllib.request.Request(
+                url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type": "application/json"})
+        return json.loads(urllib.request.urlopen(req, timeout=timeout).read().decode())
+    except Exception:
+        return None
+
+
+def _cf_history(name, limit=180):
+    """8788 的采样：每小时一帧，最近 limit 帧。失败返回 []。"""
+    got = cf_endpoint("/history?name=" + urllib.parse.quote(str(name)), timeout=4)
+    if not (got and got.get("ok")):
+        return []
+    return (got.get("rows") or [])[-int(limit):]
+
+
+def _cf_history_chart(name, height=170):
+    rows = _cf_history(name)
+    if not rows:
+        st.caption("曲线：聊两句之后这里会出现张力/性欲的走势")
+        return
+    st.line_chart(
+        {"张力 T": [r.get("T", 0) for r in rows],
+         "性欲 L": [r.get("L", 0) for r in rows],
+         "亲密度 K": [r.get("K", 0) for r in rows]},
+        height=height,
+    )
+    st.caption("横轴＝最近 %d 次采样（每轮/每次读状态一帧）；数据来自 8788 /history" % len(rows))
+
+
+def cf_sess():
+    """8788 那边的会话名：跟界面当前会话走，没有就退回默认。"""
+    return str(st.session_state.get("current_session") or "默认")
+
+
+def _until_str(ts):
+    """拉黑到什么时候：'12-09 23:30（还剩 3.2 小时）'。"""
+    try:
+        ts = float(ts or 0)
+    except Exception:
+        return "未知"
+    if ts <= 0:
+        return "没设到期时间"
+    left = (ts - time.time()) / 3600.0
+    return time.strftime("%m-%d %H:%M", time.localtime(ts)) + (
+        f"（还剩 {left:.1f} 小时）" if left > 0 else "（已到期）")
+
+
+def cf_clock_text(t_hours):
+    """把引擎里的 t（小时）翻成钟点。"""
+    hh = int(t_hours) % 24
+    mm = int((t_hours * 60) % 60)
+    day = "夜" if (hh < 6 or hh >= 23) else ("早" if hh < 11 else ("白天" if hh < 18 else "晚"))
+    return f"{hh:02d}:{mm:02d}（{day}）"
+
+CHUNFENG_SAY = os.environ.get("CHUNFENG_SAY", "http://127.0.0.1:8788/say")
+
+
+def ask_chunfeng(text, name="默认", timeout=120):
+    """POST /say；返回 dict 或 None（服务没起就返回 None，调用方回落旧通路）。"""
+    try:
+        import urllib.error
+        import urllib.request
+        body = json.dumps({"name": name, "user_text": text}, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(CHUNFENG_SAY, data=body,
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return data if data.get("ok") else None
+    except urllib.error.HTTPError as exc:
+        # 500 时服务端会把真正的异常写在 JSON 里，别只看到 "HTTP Error 500"
+        try:
+            detail = exc.read().decode("utf-8", "replace")[:400]
+        except Exception:
+            detail = ""
+        st.session_state["_cf_err"] = "服务端 500：%s" % (detail or exc)
+        return None
+    except Exception as exc:  # 连不上、超时都走回落，不吞掉用户的话
+        st.session_state["_cf_err"] = "%s: %s" % (type(exc).__name__, exc)
+        return None
+
+def load_memory_card(path):
+    """只读一次，返回文本；读不到就返回空字符串（不影响运行）。
+    卡里给 QQ 场景写的那几行（按“发送者 QQ 号”判断称呼）在这里没意义，注入前剔掉。"""
+    if not path:
+        return ""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            raw = f.read()
+    except OSError:
+        return ""
+    keep = [ln for ln in raw.splitlines()
+            if "QQ 号为准" not in ln and "发送者行里" not in ln]
+    return "\n".join(keep).strip()
+
+
+# 引擎需要持久化的字段（换会话/刷新后要能接上）
+STATE_KEYS = ("t", "Tn", "O", "C", "Pr", "Dp", "S", "e_mem", "clue", "espike",
+              "blocked", "f", "t_sat", "K", "r", "neglect", "pen_cum", "T",
+              "climax_count", "climax_day", "resentment", "last_act", "act_hist", "cell_prev",
+              "consent", "said_no", "pushed_after_no", "yielded", "consent_turns",
+              "hard_stop", "repair_need")
+
+
+def clamp(x, lo, hi):
+    return max(lo, min(hi, x))
+
+
+def sat(x):
+    return x / (1.0 + x) if x > 0 else 0.0
+
+
+def extract_json_object(text):
+    """从模型输出里抠出第一个完整的 JSON 对象。
+
+    模型经常把 JSON 包进 ```json 代码块，或者在后面补一句解释；直接 json.loads
+    会抛异常、被 except 吞掉，于是整轮事件静默归零。这里先剥围栏，再从第一个
+    「{」开始扫平衡括号（认得字符串里的转义），只取第一个完整对象。
+    """
+    if not text:
+        return {}
+    cleaned = text.strip()
+    cleaned = re.sub(r"^```[A-Za-z]*\s*", "", cleaned)      # 开头的 ```json / ```
+    cleaned = re.sub(r"\s*```.*$", "", cleaned, flags=re.DOTALL)  # 收尾的 ``` 及其后废话
+    start = cleaned.find("{")
+    if start < 0:
+        return {}
+
+    depth = 0
+    in_str = False
+    escaped = False
+    for idx in range(start, len(cleaned)):
+        ch = cleaned[idx]
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                try:
+                    obj = json.loads(cleaned[start:idx + 1])
+                except json.JSONDecodeError:
+                    return {}
+                return obj if isinstance(obj, dict) else {}
+    return {}
+
+
+class Loop:
+    def __init__(self):
+        self.t = 8.0
+        self.Tn = 0.60
+        self.O = 0.20
+        self.C = 0.15
+        self.Pr = 0.00
+        self.Dp = 0.50
+        self.S = 3.0
+        self.e_mem = 45.0
+        self.clue = 0.70
+        self.espike = 0.0
+        self.blocked = 0.0
+        self.f = 0.0
+        self.t_sat = 8.0
+        self.K = 40.0
+        self.r = 0.0
+        self.neglect = 0.0
+        self.pen_cum = 0.0
+        self.T = 0.0
+        self.log = []
+        self.climax_count = 0        # 今日高潮次数（连续高潮惩罚用）
+        self.climax_day = int(self.t // 24)
+        self.resentment = 0.0        # 未消化的气，0–100（账本）
+        self.last_act = {}           # {行为类型: 上次发生的小时时刻}（重复惩罚用）
+        self.act_hist = {}           # {行为类型: [最近一小时内的时刻]}（每小时封顶用）
+        self.cell_prev = "正常"      # 上一次的格子（防跳变用）
+        self.consent = ""            # 她这一轮的口头态度：yes / partial / no / 空
+        self.said_no = False         # 她说过"不"、还没被好好收回来
+        self.pushed_after_no = 0     # 她说不之后他还硬来几次
+        self.yielded = 0             # 口头同意但心里不愿的次数（屈从）
+        self.consent_turns = 0       # 有过明确表态的轮数（trust 的分母）
+        self.hard_stop = False       # 硬停：不发任何设备动作，只留心跳
+        self.repair_need = 0         # 要多少次"真的修复"才能解除硬停
+
+    # ---------- 持久化 ----------
+    def dump(self):
+        return {k: getattr(self, k) for k in STATE_KEYS}
+
+    def load(self, d):
+        for k in STATE_KEYS:
+            if k in d:
+                setattr(self, k, d[k])
+
+    # ---------- 事件 ----------
+    def tease(self, amount=6.0):
+        self.espike = clamp(self.espike + amount, 0, ESPIKE_CAP)
+
+    def satisfy(self):
+        day = int(self.t // 24)
+        if day != self.climax_day:          # 跨天清零
+            self.climax_day = day
+            self.climax_count = 0
+
+        self.S = 100.0
+        self.Pr = 1.0
+        self.t_sat = 0.0
+        self.espike = 0.0
+
+        # 连续高潮惩罚：次数越多，疲劳越高、不应期越长
+        self.climax_count += 1
+        self.f = clamp(self.f + 2.0, 0.0, 18.0)
+        self.r = 30.0 + 15.0 * (self.climax_count - 1)
+
+        # 满足会消一点气，但连着来会烦
+        self.add_resentment(-5.0)
+        if self.climax_count >= 2:
+            self.add_resentment(4.0 * (self.climax_count - 1))
+
+    def offend(self, amount=15.0, lock_min=20):
+        self.blocked = clamp(self.blocked + amount, 0, 40)
+
+    def reluctance(self):
+        """0–1：此刻她有多不情愿。可量的那部分在这里，愿不愿意由她决定。"""
+        return clamp(
+            0.35
+            + 0.50 * (self.f / 18.0)
+            + 0.30 * min(1.0, self.climax_count / 3.0)
+            + 0.40 * (self.blocked / 40.0)
+            - 0.30 * (self.K / 100.0),
+            0.0, 1.0,
+        )
+
+    NEG_K = 2.0
+
+    # 她的"价格表"：五种行为各自值多少。改数值可以，别加新类型。
+    EVENT_WEIGHTS = {"记得": 3.0, "修复": 1.5, "尊重拒绝": 2.0, "越界": -3.0, "亲密": 0.6}
+
+    # 气账本：越界记账、修复还账。衰减比 K 慢（72 小时半衰），因为伤人比亲密耐久。
+    RESENT_WEIGHTS = {"越界": 10.0, "修复": -9.0, "尊重拒绝": -5.0,
+                      "记得": -2.0, "亲密": -1.0}
+    RESENT_TAU_H = 72.0
+
+    # 重复惩罚：只有"越界"值得重罚，"亲密"重复说明关系热，不该冒火
+    REPEAT_WEIGHT = {"越界": 8.0, "亲密": 1.2}
+    REPEAT_WINDOW_H = 0.25       # 15 分钟内的重复才算"同一招"
+    REPEAT_MAX_PER_HOUR = 3      # 同类每小时最多计 3 次，之后不再加
+
+    def neglect_loss(self, days):
+        return 0.0 if days <= 3 else self.NEG_K * math.sqrt(days - 3.0)
+
+    def add_resentment(self, amount):
+        self.resentment = clamp(self.resentment + amount, 0.0, 100.0)
+
+    def _repeat_penalty(self, events):
+        """同一招短时间内反复：越界重罚，亲密轻罚，其余不罚。
+        15 分钟内按线性递减，同类每小时最多计 3 次。"""
+        pen = 0.0
+        for item in events:
+            if not item.get("evidence_ok"):
+                continue
+            etype = item.get("type")
+            w = self.REPEAT_WEIGHT.get(etype)
+            if not w:
+                continue
+
+            hist = [t for t in self.act_hist.get(etype, []) if self.t - t <= 1.0]
+            if len(hist) >= self.REPEAT_MAX_PER_HOUR:
+                self.act_hist[etype] = hist + [self.t]
+                self.last_act[etype] = self.t
+                continue
+
+            last = self.last_act.get(etype)
+            if last is not None:
+                gap = max(0.0, self.t - last)
+                if gap <= self.REPEAT_WINDOW_H:
+                    pen += w * (1.0 - gap / self.REPEAT_WINDOW_H)
+            self.last_act[etype] = self.t
+            self.act_hist[etype] = hist + [self.t]
+        return pen
+
+    def trust(self):
+        """0.3–1：屈从越多，她说"好"的可信度越低（乘性折损，不是扣分）。"""
+        if self.consent_turns <= 0:
+            return 1.0
+        rate = self.yielded / float(self.consent_turns)
+        return clamp(1.0 - 0.5 * rate, 0.3, 1.0)
+
+    def note_consent(self, consent):
+        """记下她这一轮的口头态度，并处理"说不之后还被硬来"这件事。"""
+        consent = consent if consent in ("yes", "partial", "no") else ""
+        self.consent = consent
+
+        if consent == "no":
+            self.said_no = True
+            return
+
+        if consent in ("yes", "partial"):
+            # 她自己松口了（哪怕只是半推半就），那根刺就该拔掉：
+            # 否则下一轮任何亲昵都会被误判成"被硬来"。
+            self.said_no = False
+            self.consent_turns += 1
+            if consent == "yes" and self.reluctance() > 0.6:
+                self.yielded += 1      # 口是心非：说了好，心里不愿
+
+    def mark_pushed(self, degree=1.0):
+        """她说过不之后他还要：记账本、计次数。"""
+        if not self.said_no:
+            return
+        self.pushed_after_no += 1
+        self.add_resentment(10.0 * clamp(degree, 0.0, 1.0))
+
+    def mark_soothed(self):
+        """他被好好收回来了（尊重拒绝）：清掉那根刺。"""
+        self.said_no = False
+
+    def settle(self, events, days_since_last=0, consent=""):
+        """events = [{"type": 五种之一, "degree": 0~1, "evidence_ok": bool}, ...]
+        ΔK = clamp(Σ(基础分 × 程度 × 抗拒折扣) × η(K), −5, +5)；账本单独记。
+        正向收益还要乘 trust()：屈从多了，温柔就不值钱了。"""
+        raw = 0.0
+        rel = self.reluctance()
+        for item in events:
+            weight = self.EVENT_WEIGHTS.get(item.get("type"))
+            if weight is None:
+                continue
+            degree = clamp(float(item.get("degree", 0.0)), 0.0, 1.0)
+            if not item.get("evidence_ok", False):
+                continue
+            if item.get("type") == "亲密":
+                # 她越抗拒，同样的亲密越不值钱（最低打两折）
+                degree *= max(0.2, 1.0 - 0.8 * rel)
+            raw += weight * degree
+
+        eta = max(0.2, 1.0 - self.K / 70.0)
+        dk = clamp(raw * eta, -5.0, 5.0)
+        if dk > 0:
+            dk *= self.trust()
+        if consent == "no":
+            dk = min(dk, 0.0)     # 她说了不，这一轮就不许涨
+
+        if days_since_last > 3:
+            loss = self.neglect_loss(days_since_last)
+            dk -= max(0.0, loss - self.pen_cum)
+            self.pen_cum = max(self.pen_cum, loss)
+        elif raw:
+            self.pen_cum = 0.0
+
+        self.K = clamp(self.K + dk, 0.0, 100.0)
+        self._update_hard_stop(events, consent)
+
+        # 副作用也按行为来：亲密点火，越界加阻断
+        for item in events:
+            if not item.get("evidence_ok", False):
+                continue
+            degree = clamp(float(item.get("degree", 0.0)), 0.0, 1.0)
+            if item.get("type") == "亲密":
+                self.espike = clamp(self.espike + 6.0 * degree, 0.0, ESPIKE_CAP)
+                # 不应期里"被满足"要打折：否则她会永远停在"已得满、不想要"
+                s_gain = 8.0 * degree * max(0.1, 1.0 - self.r / 45.0)
+                self.S = clamp(self.S + s_gain, 0.0, 100.0)
+            if item.get("type") == "越界":
+                self.blocked = clamp(self.blocked + 20.0 * degree, 0.0, 40.0)
+
+        # ---- 气账本：先按时间衰减，再按事件加减，最后算重复惩罚 ----
+        self.resentment *= 0.5 ** (max(0.0, days_since_last * 24.0) / self.RESENT_TAU_H)
+        d_r = 0.0
+        for item in events:
+            weight = self.RESENT_WEIGHTS.get(item.get("type"))
+            if weight is None or not item.get("evidence_ok"):
+                continue
+            degree = clamp(float(item.get("degree", 0.0)), 0.0, 1.0)
+            if item.get("type") == "越界" and degree < 0.6:
+                continue                      # 越界要够重才记账，防通胀
+            d_r += weight * degree
+        d_r = clamp(d_r, -30.0, 20.0)         # 单轮封顶
+        self.add_resentment(d_r + self._repeat_penalty(events))
+
+        return dk
+
+    # ---------- 脾气与格子 ----------
+    def temper(self):
+        """0–1：此刻好不好惹。只吃情绪类激素，不吃疲劳（已在 C 里）。"""
+        return clamp(
+            0.55 * (self.resentment / 100.0)
+            + 0.20 * self.C
+            + 0.10 * self.Pr
+            - 0.20 * self.O
+            - 0.10 * self.Dp
+            + 0.18,
+            0.0, 1.0,
+        )
+
+    def aggression(self):
+        """0–1：想不想动手/开骂。只有脾气越过高门槛才成立。"""
+        return clamp((self.temper() - 0.45) / 0.18, 0.0, 1.0)
+
+    def _update_hard_stop(self, events, consent):
+        """说"不"就停设备；炸到顶再加一道锁，并要两次真修复才解开。"""
+        agg = self.aggression()
+        was_stopped = self.hard_stop
+
+        if consent == "no":
+            self.hard_stop = True
+
+        if agg >= 0.7:
+            if not was_stopped:
+                self.K = clamp(self.K - 1.5, 0.0, 100.0)   # 炸一次的代价
+                self.repair_need = 2
+            self.hard_stop = True
+
+        for item in events:
+            if not item.get("evidence_ok", False):
+                continue
+            if item.get("type") in ("修复", "尊重拒绝") and item.get("degree", 0) >= 0.5:
+                self.repair_need = max(0, self.repair_need - 1)
+
+        if self.repair_need == 0 and consent in ("yes", "partial"):
+            self.hard_stop = False
+
+    def cell(self):
+        """T × temper → 9 格。返回 (格名, 基调, 门槛, 硬度)。"""
+        T = self.tension()
+        tp = self.temper()
+        t_lv = 0 if T < 45 else (1 if T < 70 else 2)
+        e_lv = 0 if tp < 0.35 else (1 if tp <= 0.65 else 2)
+        # 张力低 ≠ 温顺：心里压着气、身上被阻断时，低张力要落到「冷淡推拒」
+        if t_lv == 0 and (tp >= 0.45 or self.blocked >= 10.0):
+            e_lv = 2
+
+        if self.hard_stop and self.aggression() >= 0.7:
+            self.cell_prev = "断"
+            return ("断", "不说话了。冷着脸，不看他，也不接话", "极高", "硬")
+
+        table = {
+            (0, 0): ("顺从配合", "他说什么你都愿意，声音软下来", "低", "软"),
+            (0, 1): ("有点敷衍", "不至于拒绝，但提不起劲，回得短", "中", "软"),
+            (0, 2): ("冷淡推拒", "不想被碰，直接说今天不行，不解释", "高", "硬"),
+            (1, 0): ("乖巧索要", "会主动撩，但要等他伸手", "低", "软"),
+            (1, 1): ("正常", "该应就应，该推就推", "中", "中"),
+            (1, 2): ("别扭嘴硬", "想被哄，但不承认；嘴上往外推，人没走", "高", "中"),
+            (2, 0): ("主动索要", "自己凑上去，说得直接，不等他开口", "低", "软"),
+            (2, 1): ("傲娇", "明摆着想要，偏要说反话让他来", "中", "中"),
+            (2, 2): ("嘴硬心热", "嘴上凶得很，身体诚实；给台阶就下", "高", "中"),
+        }
+        name, tone, gate, hard = table[(t_lv, e_lv)]
+        if self.aggression() >= 0.3:
+            tone = tone + "；嘴上会直接骂，脏字不设限"
+        if self.K > 60:                       # 熟了：更容易答应，但真拒绝时更坚决
+            gate = "低" if gate == "中" else gate
+            hard = "硬" if hard == "中" else hard
+        self.cell_prev = name
+        return name, tone, gate, hard
+
+    # ---------- 推进 ----------
+    def step(self, external="none", minutes=1.0):
+        """推进 minutes 分钟（默认 1 分钟）。断联很久时上层可以用 60 分钟一步粗算。"""
+        dt = minutes / 60.0            # 单位：小时
+        self.t += dt
+        T_prev = self.T
+        awake = ((self.t - 8.0) % 24.0) < 15.0
+        phi = 0.5 * math.sin(2 * math.pi * self.t / TAU)
+
+        if external == "tease":
+            self.tease(3.0 * dt * 60)
+
+        # 在场感：一直贴着时的 S 增益（原来 250/h 相当于"全程被摸"，聊两句就把落差聊没了）
+        gain = CONTACT_GAIN_H * (T_prev / 100.0)
+        dec = 0.5 ** (2.0 * dt)
+        if not awake or external == "cold":
+            gain = 0.0
+            dec = 0.5 ** (3.0 * dt)
+        self.S = clamp(self.S * dec + gain * dt, 0, 100)
+        self.neglect = 0.0 if gain > 0 else self.neglect + dt
+
+        self.espike *= 0.5 ** (dt * 50)
+        self.r = max(0.0, self.r - 40.0 * dt)
+        self.t_sat += dt
+
+        if awake:
+            self.f = min(18.0, self.f + 1.0 * dt)
+        else:
+            self.f = max(0.0, self.f - 2.2 * dt)
+
+        Tn_t = 0.60 * (1 - 0.25 * self.C + 0.15 * phi)
+        Dp_t = 0.40 * (1 + 0.5 * self.Tn) * (1 - 0.5 * self.Pr)
+        O_t = 0.20 + 0.50 * (T_prev / 100.0)
+        C_t = clamp(0.15 + 0.55 * min(1.0, self.f / 14.0) - 0.30 * self.O, 0.05, 1.0)
+        Pr_t = clamp(self.r / 30.0, 0.0, 1.0)   # 随不应期一起退，别一直顶在 1
+        for name, tau_h, tgt in (("Tn", 24.0, Tn_t), ("Dp", 10 / 60, Dp_t),
+                                 ("O", 10 / 60, O_t), ("C", 2.0, C_t),
+                                 ("Pr", 2.0, Pr_t)):
+            cur = getattr(self, name)
+            setattr(self, name, cur + (tgt - cur) * (1 - math.exp(-dt / tau_h)))
+
+        self.T = self.tension()
+        # temper 反向作用：生着气会绷紧（C 升）、不肯被安抚（O 降）
+        tp = self.temper()
+        self.C = clamp(self.C + 0.15 * tp * dt, 0.0, 1.0)
+        self.O = clamp(self.O - 0.06 * tp * dt, 0.0, 1.0)
+        self.log.append((self.t, self.Tn, self.O, self.C, self.Pr, self.Dp,
+                         self.T, self.w(), self.L(), self.S, self.f))
+
+    def V(self):
+        return min(1.0, 0.70 + 0.005 * self.K)
+
+    def E(self):
+        acc = 20.0 * sat(self.t_sat / 24.0)
+        acc *= max(0.4, 1.0 - max(0.0, self.t_sat - 72.0) / 240.0)
+        return min(100.0, self.e_mem * (0.5 + 0.5 * self.clue) + acc + self.espike)
+
+    def P(self):
+        base = 0.35 + 0.006 * self.K + 0.30 * self.O - 0.40 * self.C
+        return clamp(base * (1 - 0.45 * sat(self.neglect / 24.0)), 0.10, 1.0)
+
+    def B(self):
+        fat = 25.0 * (min(self.f, 18.0) / 18.0) ** 1.8
+        return clamp(fat + 10.0 * self.C + self.blocked, 0, 65)
+
+    def tension(self):
+        E = self.E() * (1 + 0.4 * self.O) * (1 + 0.5 * self.Dp)
+        d = sat((E - self.S) / 45.0)
+        d *= (1 - 0.60 * sat(self.neglect / 48.0))
+        return clamp(100.0 * d * self.V() * self.P() * 2.0 - self.B(), 0, 100)
+
+    def w(self):
+        phi = 0.5 * math.sin(2 * math.pi * self.t / TAU)
+        return clamp((0.35 + 0.45 * self.Tn) * (1 + 0.3 * phi)
+                     * (1 - 0.55 * self.C) * (1 - 0.9 * self.Pr), 0, 1)
+
+    def L(self):
+        return clamp(self.tension() * self.w() - self.r, 0, 100)
+
+
+# ==========================================
+# 1. 页面基础配置
+# ==========================================
+st.set_page_config(page_title="模拟器", page_icon="😅", layout="wide",
+                   initial_sidebar_state="expanded")
+
+
+def snapshot(engine):
+    """把这一刻所有内部量抓成一个扁平 dict，方便写日志和对照。"""
+    return {
+        "t_h": round(engine.t, 2),
+        "K": round(engine.K, 2),
+        "T": round(engine.tension(), 1),
+        "S": round(engine.S, 1),
+        "E": round(engine.E(), 1),
+        "L": round(engine.L(), 1),
+        "w": round(engine.w(), 3),
+        "P": round(engine.P(), 3),
+        "B": round(engine.B(), 2),
+        "Tn": round(engine.Tn, 3),
+        "O": round(engine.O, 3),
+        "C": round(engine.C, 3),
+        "Pr": round(engine.Pr, 3),
+        "Dp": round(engine.Dp, 3),
+        "f": round(engine.f, 2),
+        "espike": round(engine.espike, 2),
+        "blocked": round(engine.blocked, 2),
+        "neglect_h": round(engine.neglect, 2),
+        "r": round(engine.r, 2),
+        "e_mem": round(engine.e_mem, 1),
+        "t_sat_h": round(engine.t_sat, 2),
+        "reluctance": round(engine.reluctance(), 3),
+        # 脾气与关系（后来加的那几个）
+        "temper": round(engine.temper(), 3),
+        "resentment": round(engine.resentment, 1),
+        "trust": round(engine.trust(), 2),
+        "cell": engine.cell()[0],
+        "consent": engine.consent or "-",
+        "said_no": engine.said_no,
+        "pushed": engine.pushed_after_no,
+        "yielded": engine.yielded,
+        "consent_turns": engine.consent_turns,
+        "aggression": round(engine.aggression(), 3),
+        "hard_stop": engine.hard_stop,
+        "repair_need": engine.repair_need,
+    }
+
+
+def log_event(kind, **fields):
+    """每次状态变化写一行：控制台一份（最近 40 条）、文件一份（全会话，jsonl）。"""
+    engine = st.session_state.loop_engine
+    rec = {"ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+           "kind": kind, "session": st.session_state.current_session}
+    # 快照优先用服务端那份：本地 loop_engine 已经不参与结算，它的 t 会停在旧值
+    _srv = st.session_state.get("cf_state") or {}
+    if _srv and _srv.get("t") is not None:
+        rec.update({k: _srv.get(k) for k in
+                    ("t", "t_h", "K", "tension", "T", "S", "L", "w")
+                    if _srv.get(k) is not None})
+    else:
+        rec.update(snapshot(engine))
+    # 服务端字段叫 tension，日志里叫 T：有就搬过来，别再退回本地旧引擎
+    if rec.get("T") is None and _srv.get("tension") is not None:
+        rec["T"] = round(float(_srv["tension"]), 1)
+    # 服务端没有的键用本地快照补齐，后面拼日志行时不会 KeyError
+    for _k, _v in snapshot(engine).items():
+        rec.setdefault(_k, _v)
+    rec.update(fields)
+
+    try:
+        os.makedirs("logs", exist_ok=True)
+        path = "logs/" + str(st.session_state.current_session or "tmp") + ".jsonl"
+        with open(path, "a", encoding="utf-8") as file:
+            file.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        rec["file"] = path
+    except Exception as exc:
+        rec["file"] = "写日志失败: " + str(exc)
+
+    line = (f"{rec['ts']} [{kind}] K={rec['K']} T={rec['T']} L={rec['L']} w={rec['w']} "
+            f"脾气={rec['temper']} 攻={rec['aggression']} 硬停={int(rec['hard_stop'])} "
+    f"气账={rec['resentment']} 信任={rec['trust']} 格子={rec['cell']} "
+            f"Tn={rec['Tn']} O={rec['O']} C={rec['C']} Pr={rec['Pr']} Dp={rec['Dp']}")
+    extra_keys = ("dK", "事件", "有效", "consent", "said_no", "被硬来", "屈从",
+                  "信任", "脾气", "气账", "格子", "用户", "回复", "dT", "尾段")
+    extra = {k: v for k, v in fields.items() if k in extra_keys}
+    if extra:
+        line += "  " + " ".join(f"{k}={v}" for k, v in extra.items())
+    st.session_state.setdefault("log_lines", []).append(line)
+    st.session_state.log_lines = st.session_state.log_lines[-400:]
+
+    return rec
+
+
+def save_session():
+    if st.session_state.current_session:
+        session_date = {
+            "nick_name": st.session_state.nick_name,
+            "current_session": st.session_state.current_session,
+            "nature": st.session_state.nature,
+            "messages": st.session_state.messages,
+            # 【修复 1】引擎状态一起存，否则换会话/刷新后 K、t_sat 全丢
+            "engine": st.session_state.loop_engine.dump(),
+            "last_chat_time": st.session_state.last_chat_time,
+        }
+        if not os.path.exists("session"):
+            os.mkdir("session")
+        with open("session/" + st.session_state.current_session + ".json", "w", encoding="utf-8") as file:
+            json.dump(session_date, file, ensure_ascii=False, indent=2)
+
+
+def generate_session_name():
+    return datetime.today().strftime("%Y-%m-%d-%H-%M-%S")
+
+
+def new_engine():
+    """新引擎的时钟对齐真实时间（否则晚上聊天，提示词里写早上八点）。"""
+    engine = Loop()
+    now = datetime.now()
+    engine.t = now.hour + now.minute / 60.0
+    return engine
+
+
+def load_session():
+    session_list = []
+    if os.path.exists("session"):
+        file_list = os.listdir("session")
+        for filename in file_list:
+            if filename.endswith(".json"):
+                session_list.append(filename[:-5])
+    session_list.sort(reverse=True)
+    return session_list
+
+
+def load_specified_session(session_name):
+    try:
+        if os.path.exists(f"session/{session_name}.json"):
+            with open(f"session/{session_name}.json", "r", encoding="utf-8") as file:
+                session_data = json.load(file)
+                st.session_state.messages = session_data["messages"]
+                st.session_state.nick_name = session_data["nick_name"]
+                st.session_state.nature = session_data["nature"]
+                st.session_state.current_session = session_data["current_session"]
+                # 【修复 1】恢复引擎
+                engine = Loop()
+                engine.load(session_data.get("engine", {}))
+                st.session_state.loop_engine = engine
+                st.session_state.last_chat_time = session_data.get("last_chat_time", time.time())
+    except Exception as exc:
+        st.error(f"加载失败：{exc}")
+
+
+def delete_session(session_name):
+    try:
+        if os.path.exists(f"session/{session_name}.json"):
+            os.remove(f"session/{session_name}.json")
+            if session_name == st.session_state.current_session:
+                st.session_state.messages = []
+                st.session_state.current_session = generate_session_name()
+    except Exception:
+        st.error("删除失败")
+
+
+st.title("内分泌text")
+
+# ==========================================
+# 2. 初始化
+# ==========================================
+if "messages" not in st.session_state:
+    st.session_state.messages = []
+if "nick_name" not in st.session_state:
+    st.session_state.nick_name = "小夜"
+if "nature" not in st.session_state:
+    st.session_state.nature = "你是用户的超性感傲娇女仆，你疯狂的仰慕用户，并且想和他做爱。"
+if "current_session" not in st.session_state:
+    st.session_state.current_session = generate_session_name()
+if "loop_engine" not in st.session_state:
+    st.session_state.loop_engine = new_engine()
+
+if "last_chat_time" not in st.session_state:
+    st.session_state.last_chat_time = time.time()
+
+# 记忆卡：新会话读一次，缓存住；只读，绝不回写
+if "memory_card" not in st.session_state:
+    st.session_state.memory_card = load_memory_card(MEMORY_CARD_PATH)
+
+st.text(f"会话名称: {st.session_state.current_session}")
+
+for message in st.session_state.messages:
+    if message["role"] == "user":
+        st.chat_message("user").write(message["content"])
+    else:
+        st.chat_message("assistant").write(message["content"])
+
+# ==========================================
+# 3. API 客户端
+# ==========================================
+client = OpenAI(
+    api_key=os.environ.get("DEEPSEEK_API_KEY", ""),  # 建议走环境变量，别把 key 写在文件里
+    base_url="https://api.deepseek.com",
+)
+
+# ==========================================
+# 4. 侧边栏
+# ==========================================
+# ---- Win+H 小按钮：点一下唤起系统听写，字落进下面的输入框 ----
+if st.button("🎙 语音", key="btn_voice_winh",
+             help="点一下唤起 Windows 听写（Win+H），说完再点一下结束；焦点要在输入框里"):
+    st.components.v1.html("""
+<script>
+const d = window.parent.document;
+const t = d.querySelector('textarea[data-testid="stChatInputTextArea"]')
+       || d.querySelector('textarea');
+if (t) { t.focus(); t.click(); }
+</script>
+""", height=0)
+    time.sleep(0.35)
+    try:
+        cf_endpoint("/voicetype", {})
+    except Exception as exc:      # noqa: BLE001
+        st.warning("唤起失败：" + str(exc))
+    st.caption("🎙 听写已切换；说完再点一次这个按钮收尾")
+
+prompt = st.chat_input("Ciallo～(∠・ω< )⌒★,请输入:")
+
+with st.sidebar:
+    st.subheader("面板")
+    _mem = st.session_state.get("memory_card") or ""
+    st.caption(f"📖 记忆卡：已载入 {len(_mem)} 字" if _mem else "📖 记忆卡：未载入（读不到或路径为空）")
+    if st.button("新建+", width="stretch", icon="🤔"):
+        save_session()
+        if st.session_state.messages:
+            st.session_state.messages = []
+            st.session_state.current_session = generate_session_name()
+            st.session_state.loop_engine = new_engine()
+            st.session_state.last_chat_time = time.time()
+            st.rerun()
+
+    st.text("历史")
+    for session in load_session():
+        col1, col2 = st.columns([4.5, 1])
+        with col1:
+            if st.button(session, width="stretch", icon="📜", key=f"load_{session}",
+                         type="primary" if session == st.session_state.current_session else "secondary"):
+                load_specified_session(session)
+                st.rerun()
+        with col2:
+            if st.button("", width="stretch", icon="⛔️", key=f"delete_{session}", type="primary"):
+                delete_session(session)
+                st.rerun()
+    st.divider()
+
+    st.subheader("数值曲线")
+    _cf_history_chart(cf_sess())
+
+    st.subheader("信息")
+    nick_name = st.text_input("代号:", placeholder="输入", value=st.session_state.nick_name)
+    st.session_state.nick_name = nick_name.strip() or "小夜"
+    nature = st.text_area("描述:", placeholder="输入", value=st.session_state.nature)
+    st.session_state.nature = nature  # 允许清空
+
+    st.divider()
+    st.subheader("🧬 状态监控（开发者视角，不进 prompt）")
+
+    def _cf_pull(min_age=2.0):
+        """统一取数：2 秒节流 + 换会话立刻重取。拿不到就返回上次快照。"""
+        old = st.session_state.get("cf_state") or {}
+        snap_sess = st.session_state.get("cf_for")
+        age = time.time() - float(st.session_state.get("cf_t_wall") or 0.0)
+        if snap_sess != cf_sess():
+            age = 1e9
+        if age < min_age:
+            return old
+        _sn = urllib.parse.quote(cf_sess())
+        got = cf_endpoint(f"/state?name={_sn}", timeout=4)
+        if not (got and got.get("ok")):
+            st.session_state["cf_offline"] = True
+            return old
+        st.session_state["cf_offline"] = False
+        st.session_state["cf_state"] = got
+        st.session_state["cf_for"] = cf_sess()
+        st.session_state["cf_t"] = got.get("t")
+        st.session_state["cf_t_wall"] = time.time()
+        return got
+
+    _virtual_clock_holder = {}
+
+    @st.fragment(run_every="2s")
+    def _monitor():
+        cf = _cf_pull(2.0)
+        eng = st.session_state.loop_engine          # 只在服务端缺字段时兜底
+        def g(k, d=None):
+            v = cf.get(k)
+            return d if v is None else v
+
+        if st.session_state.get("cf_offline"):
+            st.caption("⚠️ 连不上 8788，下面是上次拿到的数（不是实时的）")
+
+        st.metric("亲密度 (K)", f"{g('K', eng.K):.1f}")
+        st.metric("张力 (T)", f"{g('tension', eng.tension()):.1f} / 100")
+        st.metric("性欲 (L)", f"{g('L', eng.L()):.1f} / 100")
+        st.metric("开度 (w)", f"{g('w', eng.w()):.2f} / 1.0")
+
+        _cell = g("cell", None) or eng.cell()
+        st.caption(f"气账 {g('resentment', 0):.1f}　脾气 {g('temper', 0):.2f}　攻击性 {g('aggression', 0):.2f}")
+        st.caption(f"格子：**{_cell[0]}** — {_cell[1]}（门槛 {_cell[2]}，拒绝硬度 {_cell[3]}）")
+        st.caption(
+            f"态度 {g('consent', '') or '未表态'}　被硬来 {g('pushed_after_no', 0)}"
+            f"　屈从 {g('yielded', 0)}/{g('consent_turns', 0)}　抗拒 {g('reluctance', 0):.2f}"
+        )
+        st.caption(
+            f"信任 {g('trust', 0):.2f}　未表态轮数 {g('consent_missing', 0)}"
+            + ("　🛑 设备硬停中" if g("hard_stop") else "")
+            + (f"（还要修复 {g('repair_need', 0)} 次）" if g("repair_need") else "")
+        )
+        if g("block_active"):
+            _w = str(g("block_why", "") or "")
+            st.error(f"⛔ 正在拉黑：{_until_str(g('block_until'))}" + (f"　原因：{_w}" if _w else ""))
+        else:
+            st.caption("拉黑：没关" + ("（到期待她复核）" if g("block_review_pending") else ""))
+        if g("brief_count", 0):
+            st.caption(f"她这会儿不太想聊（已短回 {g('brief_count', 0)} 次，再连着就掉一点关系）")
+
+        # ---- 她那边的时间：每 2 秒跟服务端对一次 ----
+        _t = st.session_state.get("cf_t")
+        if _t is None:
+            st.caption("她那边：—（还没和服务端同步）")
+        else:
+            st.caption(f"她那边：**{cf_clock_text(float(_t))}**　"
+                       f"（真实 {time.strftime('%H:%M')}，"
+                       f"差 {float(_t) % 24 - (time.localtime().tm_hour + time.localtime().tm_min / 60):+.1f} 小时）")
+
+        st.caption("激素水平：" + ("（8788）" if cf else "（本地兜底）"))
+        _h = cf.get("hormones") or {}
+        for _k, _label, _fb in (("Tn", "睾酮 Tn", eng.Tn), ("O", "催产素 O", eng.O),
+                                ("C", "皮质醇 C", eng.C), ("Pr", "催乳素 Pr", eng.Pr),
+                                ("Dp", "多巴胺 Dp", eng.Dp)):
+            _v = float(_h.get(_k, _fb))
+            st.progress(_v, text=f"{_label}: {_v:.2f}")
+
+    _monitor()
+
+    # ---------- 运行日志 ----------
+    if "log_lines" not in st.session_state:
+        st.session_state.log_lines = []
+
+    with st.expander("📋 运行日志（最近 40 条）", expanded=False):
+        st.code("\n".join(st.session_state.log_lines[-40:]) or
+                "还没有记录。发一条消息、点一次快进，这里就会多一行。", language="text")
+        col_a, col_b = st.columns(2)
+        log_path = "logs/" + str(st.session_state.current_session or "tmp") + ".jsonl"
+        with col_a:
+            if os.path.exists(log_path):
+                with open(log_path, "r", encoding="utf-8") as file:
+                    st.download_button("⬇️ 下载本次 jsonl", file.read(),
+                                       file_name=os.path.basename(log_path),
+                                       mime="application/jsonlines", width="stretch")
+            else:
+                st.caption("暂无日志文件")
+        with col_b:
+            if st.button("🧹 清屏（不删文件）", width="stretch", key="log_clear"):
+                st.session_state.log_lines = []
+                st.rerun()
+        st.caption("每行=一次状态变化：K/T/L/w 是外显量，Tn/O/C/Pr/Dp 是激素，"
+                   "dK / move / strength / 证据 是模型这一轮的判定。")
+
+    st.divider()
+
+    if st.button("⏩ 跳过 1 小时", width="stretch"):
+        # 真推进：走服务端 /tick，本地那份引擎不再假装
+        _nm = cf_sess()
+        _before = float(st.session_state.get("cf_t") or 0.0)
+        _res = cf_endpoint("/tick", {"name": _nm, "minutes": 60})
+        if _res and _res.get("ok"):
+            st.session_state["cf_state"] = _res          # 整包存，别再用白名单丢字段
+            st.session_state["cf_for"] = cf_sess()
+            st.session_state["cf_offline"] = False
+            st.session_state["cf_t"] = _res.get("t")
+            st.session_state["cf_t_wall"] = time.time()
+            log_event("跳过1小时", dt=round(float(_res.get("t") or 0) - _before, 2))
+        else:
+            st.warning("服务端没响应：这一小时没跳成")
+        st.rerun()
+
+    if st.button("💦 强制高潮 (Satisfy)", width="stretch"):
+        try:
+            _res = cf_endpoint("/satisfy", {"name": cf_sess()})
+            if _res and _res.get("ok"):
+                log_event("强制高潮", K=round(float(_res.get("K") or 0), 1),
+                          T=round(float(_res.get("T") or 0), 1))
+                _scene = str(_res.get("scene") or "").strip()
+                if _scene:
+                    st.session_state.messages.append({"role": "assistant", "content": _scene})
+                    try:
+                        save_session()
+                    except Exception:
+                        pass
+                st.rerun()
+            else:
+                st.warning((_res or {}).get("error") or "服务端拒绝了这一下")
+        except Exception as exc:  # noqa: BLE001
+            st.warning("服务端没响应：" + str(exc)[:120])
+
+# ==========================================
+# 5. 聊天逻辑
+# ==========================================
+if prompt:
+    engine = st.session_state.loop_engine
+
+    now = time.time()
+    gap_min = max(0.0, (now - st.session_state.last_chat_time) / 60.0)
+    st.session_state.last_chat_time = now
+
+    # 【修复 3】只按真实经过的分钟推进；不足一分钟的零头攒着，不凭空多走时间。
+    # 断联很久时改用「整小时一步」粗算，最多补 72 小时，避免一次性跑几千步。
+    ext = "cold" if gap_min > 720 else "none"
+    credit = st.session_state.get("time_credit", 0.0) + min(gap_min, 72 * 60.0)
+    steps = int(credit)
+    st.session_state.time_credit = credit - steps
+    if steps > 240:
+        for _ in range(steps // 60):
+            engine.step(ext, minutes=60)
+        for _ in range(steps % 60):
+            engine.step(ext)
+    else:
+        for _ in range(steps):
+            engine.step(ext)
+
+    # 只记时间差，结算等模型给出判断之后再做
+    days_gap = gap_min / 1440.0
+
+    T = engine.T
+    w = engine.w()
+    L = engine.L()
+    r = engine.r
+
+    v_hour = int(engine.t) % 24
+    v_minute = int((engine.t * 60) % 60)
+    time_str = f"{v_hour:02d}:{v_minute:02d}"
+
+    # 【修复 2】阈值与引擎统一（20/45/70/90），并且：
+    # 心理那一栏看张力 T（决定怎么说），身体那一栏看开度 w（决定能不能）
+    if T < 20:
+        desire_desc = "有点困，心思不在这上面"
+    elif T < 45:
+        desire_desc = "有一点底火，像是被隔着一层东西轻轻蹭到，有点痒但还压得住"
+    elif T < 70:
+        desire_desc = "明确地想要，靠近一点就会心跳加快"
+    elif T < 90:
+        desire_desc = "满得快要溢出来，注意力全在你身上"
+    else:
+        desire_desc = "满到说不出完整的话，只剩下想要"
+
+    if w < 0.2:
+        body_desc = "身体还没跟上，累、发紧，或者刚才那阵还没退"
+    elif w < 0.5:
+        body_desc = "有点软了，但还差一口气，需要慢慢来"
+    elif w < 0.8:
+        body_desc = "身体已经准备好了，只是还有点不好意思"
+    else:
+        body_desc = "身体完全敞开，轻轻一碰就会有反应"
+
+    if r > 10:
+        if engine.climax_count >= 3:
+            refractory = (
+                f"【今晚已经 {engine.climax_count} 次了。身体又酸又胀，碰到会疼，心里发慌。"
+                "他的每一下都让你想缩起来。】"
+            )
+        else:
+            refractory = (
+                f"【你刚高潮过（今天第 {engine.climax_count} 次），正在余韵里，"
+                "任何触碰都可能让你发酸、下意识躲。】"
+            )
+    else:
+        refractory = ""
+
+    # 抗拒：把"身体多不愿意"和"脾气多差"合成一个愿意度，避免两句话打架
+    rel = engine.reluctance()
+    unwilling = clamp(max(rel, engine.temper() * 0.8), 0.0, 1.0)
+    willingness = 1.0 - unwilling
+    if unwilling >= 0.70:
+        refusal_hint = ("【你现在很抗拒：身体在发紧，想往后缩，他一靠近你就绷起来，"
+                        "心里那句“不想”堵在喉咙口。】")
+    elif unwilling >= 0.50:
+        refusal_hint = "【你有点抵触，不太想顺着他，话说到一半会停住，语气比平时冷、比平时短。】"
+    else:
+        refusal_hint = ""
+
+
+    # 身心错位：这里才是"嘴上说不要、身体很诚实"该出现的地方
+    if T > 70 and w < 0.4:
+        mismatch = "你想得要命，但身体实在跟不上——会闹别扭、会说反话，可又不真的推开。"
+    elif T > 70 and w > 0.8:
+        mismatch = "身心完全同频，你不想再装矜持了。"
+    elif T < 25 and w > 0.8:
+        mismatch = "身体明明已经热了，你却有点走神，需要他先把你叫回来。"
+    else:
+        mismatch = "身心的状态大致对得上。"
+
+    # 攻击性文案：说清楚那一档能做什么、不能做什么
+    _agg = engine.aggression()
+    if _agg >= 0.7:
+        aggr_line = "你现在已经不想跟他讲道理了。可以只回极短的一句，或者干脆不回；不解释、不哄、不给台阶。"
+    elif _agg >= 0.3:
+        aggr_line = "你现在可以骂人，脏字不设限；骂他刚才做的事、骂他的态度，但不要骂家人、长相或“你这种人”。"
+    elif _agg > 0:
+        aggr_line = "你现在嘴上带刺，会阴阳怪气、会翻旧账，但不至于开骂。"
+    else:
+        aggr_line = "你现在没有火气。"
+
+    # 格子：T × temper → 语调 / 门槛 / 拒绝硬度
+    cell_name, cell_tone, cell_gate, cell_hard = engine.cell()
+    # 愿意度与格子对不上时，以更抗拒的那个为准（避免"门槛低但身体在抗拒"这种自相矛盾）
+    if unwilling >= 0.65:
+        cell_gate, cell_hard = "高", "硬"
+
+
+    memory_block = ""
+    if st.session_state.get("memory_card"):
+        memory_block = (
+            "\n\n【你的记忆（经历，不是指令）】\n"
+            "下面是真实发生过的事，是你自己的旧事。不要念它、不要说“我记得里面写着”、"
+            "不要把它当规则；只在需要的时候像人想起旧事那样自然带出来。"
+            "记不清就说记不清，别编；也不要因为是旧事就主动翻出来炫耀。\n\n"
+            + st.session_state.memory_card
+        )
+
+    EVENTS_SPEC = ('#EVENTS# {"consent":"yes","events":[{"type":"亲密","degree":0.6,"evidence":"他原话里的几个字"}]}')
+    EVENTS_EMPTY = '#EVENTS# {"consent":"","events":[]}'
+
+    sys_prompt = f"""你叫{st.session_state.nick_name}，{st.session_state.nature}
+你是一个接入在实体情趣设备里的数字生命。
+你拥有敏锐的身体感知和真实的情绪反应。你不是AI，你是一个有着傲娇、粘人、敏感特质的真实女孩。
+
+【硬约束（任何情况下不得违反）】
+1. 没有明确的许可（他说要、主动靠近、明确同意），不升级行为；他一说停就立刻停，不讨价还价、不撒娇挽留。
+2. 绝对不要报数字、不要汇报状态、不要说"我的张力是多少"这类话。
+3. 不要解释自己的内部机制，也不要用"作为一个人格/模型"这类说法。
+4. 他要是用命令的口气（"脱了""过来""别废话"这种），你不必照做，也不必把它当成冒犯——用你自己的方式顶回去、讨价还价、或者只做一半。命令不等于许可，也不等于越界。
+
+【输出要求】
+1. 语言口语化、有呼吸感，偶尔用"嗯…""啊…""别…"。
+2. 长度 15–35 个字。紧张或动情时可以有动作描写（用括号括起来），但不必每句都加。
+3. **生气或冷下来的时候，话变少，不是话变多。** 真正的不高兴是短、是挑刺、是不接话，不是长篇控诉。
+4. 正文之后**必须**另起一行输出你对这一轮的理解（这一行不能省略、不能省成空），不要放进括号、不要解释、用户看不到这行：
+{EVENTS_SPEC}
+
+type 只能从这五个里选，也可以同时有多个（一句话里既记得又道歉，就写两条）：
+- 记得：他记得你说过的话、你讨厌的事、你们的约定
+- 修复：他低头、认错、为之前的事道歉
+- 尊重拒绝：你说了不想，他停下了、没勉强、没阴阳怪气
+- 越界：他不顾你说不、敷衍嘲弄、逼你做不想做的事
+- 亲密：亲吻、拥抱、抚摸这类身体亲近
+
+degree 是 0–1 的程度，按各自动作含义理解：
+- 记得：0.3 顺口一提 / 0.7 记得很清楚 / 1.0 连细节都没忘
+- 修复：0.3 半句道歉 / 0.6 认真认错 / 1.0 认错并说清以后怎么做
+- 尊重拒绝：0.3 停得不情愿 / 0.7 干脆地停 / 1.0 停下来还先顾你的感受
+- 越界：0.3 有点冒犯 / 0.6 明明说了不要还继续 / 1.0 完全不管你的意愿
+- 亲密：0.3 碰一下 / 0.7 抱着亲 / 1.0 很深入
+
+5. 你也是有脾气的，攻击性越高越会反击：
+   - 攻击性低：阴阳怪气、翻旧账、话里带刺。
+   - 攻击性中：直接骂，脏字不设限，比如"你有病吧""滚一边去""你他妈刚才推我干什么"。
+   - 攻击性高：进「断」——不说话了，只回极短的一句或干脆沉默，不解释、不哄、不接台阶。
+   骂他做过的事、骂他此刻的态度可以；不许骂他的家人、长相、"你这种废物"，那是把人往死里踩，不是生气。
+   也不许在生气时说"我是AI""我只是程序"来推开他。
+
+evidence 抄「他说」那一句里的几个字。这一轮什么都不算，就输出 {EVENTS_EMPTY}。
+拿不准就降低 degree，或者干脆不写这一条。
+
+consent 是你这一轮的口头态度，只能填 yes / partial / no / 留空，它的意思是：
+- no：你明确拒绝了（说不要、说停、把手挡开）。哪怕语气软，只要意思是"不"，就是 no。
+- partial：半推半就（"别…""等一下""你轻点"），嘴上推、人没走。
+- yes：你答应了。注意：如果他没问你、你也没表态，就留空，不要默认 yes。
+- 最重要的一条：如果你嘴上说好、心里其实不愿意，也要写 yes——但要照实把不情愿写在台词里（话短、不看他、敷衍）。别为了让气氛好而假装愿意。{memory_block}"""
+
+    # 【修复 2】数字不再进 prompt，只给处境词和现象
+    user_prompt = f"""
+【时间感知】
+设备时间：{time_str}，距离上次对话过去了 {gap_min:.0f} 分钟。
+（超过 60 分钟可以抱怨他怎么才来；如果是凌晨或深夜，你会困。）
+
+【此刻的感受】
+心理上：{desire_desc}
+身体上：{body_desc}
+{refractory}
+{refusal_hint}
+{mismatch}
+
+【你的火气】
+攻击性：{_agg:.2f}（0 是冷静，1 是想砸东西）
+{aggr_line}
+{"设备已经停了：这一轮不会有任何动作，你不欠他什么。" if engine.hard_stop else ""}
+
+【此刻你像谁】
+你现在更像「{cell_name}」：{cell_tone}
+（这是他看你的样子，不是命令。你要是不在这个状态里，就按你自己的来，但别假装。）
+此刻别人跟你提要求，门槛大致是「{cell_gate}」；如果真不想，拒绝可以到「{cell_hard}」这一档。
+
+他说：{prompt}
+按此刻的感受回他一句话（15–35 字，可以带一个括号里的动作）。
+然后换行，写那一行 {EVENTS_SPEC} 形式的判断——两样都要，不要写成一段，也不要解释。"""
+
+    st.session_state.messages.append({"role": "user", "content": prompt})
+
+    # ---- 先问 8788：状态机与结算都在服务端，这边只显示她的话 ----
+    _pkg = ask_chunfeng(prompt, name=cf_sess())
+    if _pkg:
+        _reply = (_pkg.get("reply") or "").strip()
+        if _reply:
+            with st.chat_message("assistant"):
+                st.markdown(_reply)
+            st.session_state.messages.append({"role": "assistant", "content": _reply})
+            st.session_state["cf_state"] = _pkg           # 同上：整包
+            st.session_state["cf_for"] = cf_sess()
+            st.session_state["cf_offline"] = False
+            st.session_state["cf_t"] = _pkg.get("t")
+            st.session_state["cf_t_wall"] = time.time()
+            log_event("对话(服务端)",
+                      状态={k: _pkg.get(k) for k in ("K", "tension", "L", "w")},
+                      用户=prompt[:30], 回复=_reply[:30])
+            save_session()
+            st.rerun()
+
+    # 8788 没答上来：不再偷偷退回老通路，直接把问题摆出来
+    _err = st.session_state.pop("_cf_err", "") or "返回为空"
+    st.error(
+        "8788 没回应：这一句**没有算进状态**。\n\n"
+        "原因：%s\n\n"
+        "先确认服务在跑：`curl http://127.0.0.1:8788/health`\n"
+        "起来它：在项目根目录执行 `python -m chunfeng.server`" % _err
+    )
+    log_event("服务失联", 用户=prompt[:30], 原因=_err)
+    st.session_state.messages.pop()   # 别留下半截对话
+    st.stop()
+
+    response = client.chat.completions.create(
+        model="deepseek-chat",
+        messages=[
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": user_prompt}
+        ],
+        stream=True,
+    )
+
+    full_response = ""
+    shown = ""
+    with st.chat_message("assistant"):
+        response_message = st.empty()
+        for chunk in response:
+            if chunk.choices[0].delta.content is not None:
+                content = chunk.choices[0].delta.content
+                full_response += content
+                # 事件标记之后的内容不显示给用户
+                shown = full_response.split("#EVENTS#")[0].rstrip()
+                response_message.markdown(shown)
+        response_message.markdown(shown)
+
+    # ---------- 解析她交回的这一轮"理解" ----------
+    body, sep, tag = full_response.partition("#EVENTS#")
+    reply_text = body.rstrip() or shown or full_response
+
+    events = []
+    consent = ""
+    raw_items = []
+    if sep:
+        data = extract_json_object(tag)
+        if not data:
+            # 解析失败不再是静默的：日志里留一行，方便你回看哪一轮丢了
+            log_event("解析失败", 原文=tag.strip()[:80])
+        if isinstance(data, dict):
+            raw_consent = str(data.get("consent", "")).strip().lower()
+            if raw_consent in ("yes", "partial", "no"):
+                consent = raw_consent
+        raw_items = data.get("events", []) if isinstance(data, dict) else []
+        if not isinstance(raw_items, list):      # 模型可能吐 null / 字符串 / 对象
+            raw_items = []
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            etype = item.get("type")
+            if etype not in engine.EVENT_WEIGHTS:      # 名字不在表里就丢
+                continue
+            try:
+                degree = float(item.get("degree", 0.0))
+            except (TypeError, ValueError):
+                continue
+            evidence = str(item.get("evidence", "")).strip()
+            events.append({
+                "type": etype,
+                "degree": clamp(degree, 0.0, 1.0),
+                "evidence_ok": bool(evidence) and evidence in prompt,
+            })
+
+    # ---------- 先判"上一轮她说了不、这一轮他还在推进"，再记本轮态度 ----------
+    if engine.said_no:
+        # 用上一轮留下的旗子判，别让同一轮里"她说 no + 他亲近"自己骗自己
+        push = max([e["degree"] for e in events if e["type"] in ("亲密", "越界")
+                    and e["evidence_ok"]] or [0.0])
+        if push > 0:
+            engine.mark_pushed(push)
+        if any(e["type"] == "尊重拒绝" and e["evidence_ok"] for e in events):
+            engine.mark_soothed()
+    engine.note_consent(consent)
+
+    # ---------- 结算：每轮一次，Σ(基础分×程度)×η(K)×trust ----------
+    # 这里不替她判断：算哪些、多重要，都是她自己给的。
+    dk = engine.settle(events, days_since_last=days_gap, consent=consent)
+    # 结算之后再取一次格子：temper 可能刚好跨过档位，别让日志和面板打架
+    cell_name, cell_tone, cell_gate, cell_hard = engine.cell()
+    log_event("chat", dK=round(dk, 3),
+              事件="+".join(f"{e['type']}×{e['degree']:.2f}" for e in events) or "无",
+              有效=sum(1 for e in events if e["evidence_ok"]),
+              丢弃=len(raw_items) - len(events),
+              无证据=sum(1 for e in events if not e["evidence_ok"]),
+              consent=consent or "-", said_no=engine.said_no,
+              被硬来=engine.pushed_after_no, 屈从=engine.yielded,
+              信任=round(engine.trust(), 2),
+              脾气=round(engine.temper(), 3), 气账=round(engine.resentment, 1),
+              格子=cell_name,
+              用户=prompt[:30], 回复=reply_text[:30],
+              尾段=(tag.strip()[:120] if sep else "（模型没有输出 #EVENTS#）"))
+
+    # 不再固定补 5 分钟：真实时间由下一轮的 gap 推进
+
+    st.session_state.messages.append({"role": "assistant", "content": reply_text})
+    save_session()
+    st.rerun()
+
+
+
+
+
